@@ -2,14 +2,17 @@
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <cstdint>
+#include <cstring>
 #include <atomic>
 #include <chrono>
 #include <string>
 #include <thread>
-#include "dobby.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "Aurora", __VA_ARGS__)
 
@@ -23,6 +26,46 @@ static swap_t g_orig = nullptr;
 static EGLBoolean hook_swap(EGLDisplay d, EGLSurface s) {
     g_frames.fetch_add(1, std::memory_order_relaxed);
     return g_orig(d, s);
+}
+
+struct Ctx { void* target; int patched; };
+
+// Ищем в данных libminecraftpe.so ячейки с адресом eglSwapBuffers и подменяем их на нашу функцию
+static int scan_cb(struct dl_phdr_info* info, size_t, void* data) {
+    Ctx* c = (Ctx*)data;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "minecraftpe")) return 0;
+    uintptr_t ps = (uintptr_t)sysconf(_SC_PAGESIZE);
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr)& p = info->dlpi_phdr[i];
+        if (p.p_type != PT_LOAD || !(p.p_flags & PF_W)) continue;
+        uintptr_t start = ((uintptr_t)info->dlpi_addr + p.p_vaddr + 7) & ~(uintptr_t)7;
+        uintptr_t end = (uintptr_t)info->dlpi_addr + p.p_vaddr + p.p_memsz;
+        for (uintptr_t a = start; a + 8 <= end; a += 8) {
+            void** slot = (void**)a;
+            if (*slot == c->target) {
+                uintptr_t page = a & ~(ps - 1);
+                if (mprotect((void*)page, ps, PROT_READ | PROT_WRITE) == 0) {
+                    *slot = (void*)hook_swap;
+                    c->patched++;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void init_thread() {
+    void* egl = dlopen("libEGL.so", RTLD_NOW);
+    void* sym = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+    if (!sym) { LOG("eglSwapBuffers not found"); return; }
+    g_orig = (swap_t)sym;
+    for (int i = 0; i < 240; i++) {  // ждём загрузки игры до 2 минут
+        Ctx c{sym, 0};
+        dl_iterate_phdr(scan_cb, &c);
+        if (c.patched > 0) { LOG("hooked %d slots", c.patched); return; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    LOG("hook failed: slot not found");
 }
 
 static void fps_thread() {
@@ -63,15 +106,6 @@ static void server_thread() {
         send(c, res.data(), res.size(), MSG_NOSIGNAL);
         close(c);
     }
-}
-
-static void init_thread() {
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-    void* egl = dlopen("libEGL.so", RTLD_NOW);
-    void* sym = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
-    if (!sym) { LOG("eglSwapBuffers not found"); return; }
-    int r = DobbyHook(sym, (void*)hook_swap, (void**)&g_orig);
-    LOG("hook result: %d", r);
 }
 
 __attribute__((constructor)) static void on_load() {
