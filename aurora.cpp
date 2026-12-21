@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <cstdint>
+#include <cctype>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -88,6 +89,66 @@ static std::string status_json() {
     return "{\"fps\":" + std::to_string(g_fps.load()) +
            ",\"stage\":" + std::to_string(g_stage.load()) +
            ",\"slots\":" + std::to_string(g_slots.load()) + "}";
+}
+
+// Диагностика: ищем в таблице имён libminecraftpe.so нужные слова
+static bool has(const char* s, const char* k) {
+    for (; *s; s++) {
+        const char *a = s, *b = k;
+        while (*a && *b && tolower((unsigned char)*a) == tolower((unsigned char)*b)) { a++; b++; }
+        if (!*b) return true;
+    }
+    return false;
+}
+
+static int scan_syms(struct dl_phdr_info* info, size_t, void* data) {
+    std::string* out = (std::string*)data;
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "libminecraftpe")) return 0;
+    const ElfW(Dyn)* dyn = nullptr;
+    for (int i = 0; i < info->dlpi_phnum; i++)
+        if (info->dlpi_phdr[i].p_type == PT_DYNAMIC)
+            dyn = (const ElfW(Dyn)*)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    if (!dyn) { *out += "нет таблицы dynamic\n"; return 1; }
+    uintptr_t str = 0; size_t strsz = 0;
+    for (; dyn->d_tag != DT_NULL; dyn++) {
+        if (dyn->d_tag == DT_STRTAB) str = dyn->d_un.d_ptr;
+        if (dyn->d_tag == DT_STRSZ) strsz = dyn->d_un.d_val;
+    }
+    if (str && str < (uintptr_t)info->dlpi_addr) str += info->dlpi_addr;
+    if (!str || !strsz) { *out += "нет таблицы имён\n"; return 1; }
+    static const char* K[] = {"Gamma", "FieldOfView", "Fov", "Brightness", "NightVision", "SkyColor",
+                              "Sky", "Zoom", "Sprint", "Sneak", "Lightmap", "Fog", "Weather", "TimeOfDay", "Latency"};
+    const int N = 15;
+    int cnt[N] = {0};
+    std::string lines[N];
+    int total = 0, mangled = 0;
+    const char* p = (const char*)str;
+    const char* end = p + strsz;
+    while (p < end) {
+        size_t len = strnlen(p, (size_t)(end - p));
+        if (len > 0) {
+            total++;
+            if (!strncmp(p, "_ZN", 3)) mangled++;
+            for (int k = 0; k < N; k++) {
+                if (has(p, K[k])) {
+                    if (cnt[k]++ < 6) lines[k] += std::string("   ") + std::string(p, len > 110 ? 110 : len) + "\n";
+                    break;
+                }
+            }
+        }
+        p += len + 1;
+    }
+    *out += "Имён в таблице: " + std::to_string(total) + ", из них C++ (_ZN): " + std::to_string(mangled) + "\n";
+    for (int k = 0; k < N; k++) *out += std::string("[") + K[k] + "] найдено: " + std::to_string(cnt[k]) + "\n" + lines[k];
+    return 1;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scan(JNIEnv* env, jclass) {
+    std::string out;
+    dl_iterate_phdr(scan_syms, &out);
+    if (out.empty()) out = "libminecraftpe не найдена";
+    if (out.size() > 20000) out.resize(20000);
+    return env->NewStringUTF(out.c_str());
 }
 
 // Вызывается из Java (aurora.Overlay.status)

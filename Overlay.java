@@ -18,6 +18,7 @@ import android.widget.FrameLayout;
 
 public class Overlay {
     public static native String status();
+    public static native String scan();
     static PassWebView web;
     static final long[] taps = new long[64];
     static int ti = 0;
@@ -61,6 +62,9 @@ public class Overlay {
     static class Bridge {
         @JavascriptInterface public String status() {
             try { return Overlay.status(); } catch (Throwable t) { return "{\"fps\":0,\"stage\":0}"; }
+        }
+        @JavascriptInterface public String scan() {
+            try { return Overlay.scan(); } catch (Throwable t) { return "Ошибка: " + t; }
         }
         @JavascriptInterface public int cps() { return Overlay.cps(); }
         @JavascriptInterface public void setOpen(boolean o) { if (web != null) web.open = o; }
