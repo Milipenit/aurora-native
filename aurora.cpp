@@ -1,12 +1,11 @@
-// Aurora native v2: считает FPS игры и отдаёт статус на 127.0.0.1:38211
+// Aurora native v2: считает FPS игры и отдаёт статус в Java через JNI
+#include <jni.h>
 #include <android/log.h>
 #include <EGL/egl.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
 #include <cstdint>
 #include <cstring>
 #include <atomic>
@@ -85,38 +84,18 @@ static void fps_thread() {
     }
 }
 
-static void server_thread() {
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    int one = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in a{};
-    a.sin_family = AF_INET;
-    a.sin_port = htons(38211);
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(srv, (sockaddr*)&a, sizeof(a)) < 0 || listen(srv, 4) < 0) {
-        LOG("server start failed");
-        close(srv);
-        return;
-    }
-    while (true) {
-        int c = accept(srv, nullptr, nullptr);
-        if (c < 0) { std::this_thread::sleep_for(std::chrono::milliseconds(100)); continue; }
-        char buf[512];
-        recv(c, buf, sizeof(buf), 0);
-        std::string body = "{\"fps\":" + std::to_string(g_fps.load()) +
-                           ",\"stage\":" + std::to_string(g_stage.load()) +
-                           ",\"slots\":" + std::to_string(g_slots.load()) + "}";
-        std::string res = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                          "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
-                          "Content-Length: " + std::to_string(body.size()) +
-                          "\r\nConnection: close\r\n\r\n" + body;
-        send(c, res.data(), res.size(), MSG_NOSIGNAL);
-        close(c);
-    }
+static std::string status_json() {
+    return "{\"fps\":" + std::to_string(g_fps.load()) +
+           ",\"stage\":" + std::to_string(g_stage.load()) +
+           ",\"slots\":" + std::to_string(g_slots.load()) + "}";
+}
+
+// Вызывается из Java (aurora.Overlay.status)
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_status(JNIEnv* env, jclass) {
+    return env->NewStringUTF(status_json().c_str());
 }
 
 __attribute__((constructor)) static void on_load() {
-    std::thread(server_thread).detach();
     std::thread(fps_thread).detach();
     std::thread(init_thread).detach();
     LOG("aurora loaded");
