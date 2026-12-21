@@ -2,6 +2,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <EGL/egl.h>
+#include <GLES3/gl3.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <sys/mman.h>
@@ -24,8 +25,106 @@ static std::atomic<int> g_stage{0};  // 0 загружена, 1 ждёт игр�
 typedef EGLBoolean (*swap_t)(EGLDisplay, EGLSurface);
 static swap_t g_orig = nullptr;
 
+// ---- Экранные эффекты: яркость (гамма) и приближение, рисуем поверх кадра перед показом ----
+static std::atomic<float> g_gamma{1.0f};
+static std::atomic<float> g_zoom{1.0f};
+static std::atomic<bool> g_fx{false};
+static bool g_fxBad = false;
+static GLuint g_prog = 0, g_tex = 0, g_vao = 0;
+static int g_tw = 0, g_th = 0;
+
+static GLuint compile(GLenum type, const char* src) {
+    GLuint sh = glCreateShader(type);
+    glShaderSource(sh, 1, &src, nullptr);
+    glCompileShader(sh);
+    GLint ok = 0;
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) { glDeleteShader(sh); return 0; }
+    return sh;
+}
+
+static bool fx_init() {
+    const char* vs = "#version 300 es\nout vec2 uv;\nvoid main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));uv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}\n";
+    const char* fs = "#version 300 es\nprecision mediump float;\nin vec2 uv;\nout vec4 c;\nuniform sampler2D t;\nuniform float g;\nuniform float z;\nvoid main(){vec2 u=(uv-0.5)/z+0.5;vec3 col=texture(t,u).rgb;col=pow(col,vec3(1.0/g));c=vec4(col,1.0);}\n";
+    GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+    if (!v || !f) return false;
+    g_prog = glCreateProgram();
+    glAttachShader(g_prog, v);
+    glAttachShader(g_prog, f);
+    glLinkProgram(g_prog);
+    GLint ok = 0;
+    glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    if (!ok) return false;
+    glGenTextures(1, &g_tex);
+    glGenVertexArrays(1, &g_vao);
+    return true;
+}
+
+static void fx_draw(EGLDisplay d, EGLSurface s) {
+    if (g_fxBad) return;
+    EGLint w = 0, h = 0;
+    eglQuerySurface(d, s, EGL_WIDTH, &w);
+    eglQuerySurface(d, s, EGL_HEIGHT, &h);
+    if (w <= 0 || h <= 0) return;
+    GLint prog = 0, at = 0, tex = 0, vao = 0, fbD = 0, fbR = 0, vp[4] = {0, 0, 0, 0};
+    GLboolean cm[4] = {1, 1, 1, 1};
+    glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &at);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &fbD);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &fbR);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    glGetBooleanv(GL_COLOR_WRITEMASK, cm);
+    GLboolean dt = glIsEnabled(GL_DEPTH_TEST), bl = glIsEnabled(GL_BLEND), cf = glIsEnabled(GL_CULL_FACE),
+              sc = glIsEnabled(GL_SCISSOR_TEST), st = glIsEnabled(GL_STENCIL_TEST);
+
+    if (!g_prog && !fx_init()) { g_fxBad = true; LOG("fx init failed"); }
+    else {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, g_tex);
+        if (g_tw != w || g_th != h) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            g_tw = w; g_th = h;
+        }
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE);
+        glDisable(GL_SCISSOR_TEST); glDisable(GL_STENCIL_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glViewport(0, 0, w, h);
+        glUseProgram(g_prog);
+        glUniform1i(glGetUniformLocation(g_prog, "t"), 0);
+        glUniform1f(glGetUniformLocation(g_prog, "g"), g_gamma.load());
+        glUniform1f(glGetUniformLocation(g_prog, "z"), g_zoom.load());
+        glBindVertexArray(g_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    glBindVertexArray(vao);
+    glUseProgram(prog);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glActiveTexture(at);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbD);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbR);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glColorMask(cm[0], cm[1], cm[2], cm[3]);
+    if (dt) glEnable(GL_DEPTH_TEST);
+    if (bl) glEnable(GL_BLEND);
+    if (cf) glEnable(GL_CULL_FACE);
+    if (sc) glEnable(GL_SCISSOR_TEST);
+    if (st) glEnable(GL_STENCIL_TEST);
+}
+
 static EGLBoolean hook_swap(EGLDisplay d, EGLSurface s) {
     g_frames.fetch_add(1, std::memory_order_relaxed);
+    if (g_fx.load()) fx_draw(d, s);
     return g_orig(d, s);
 }
 
@@ -149,6 +248,12 @@ extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scan(JNIEnv* env, jclas
     if (out.empty()) out = "libminecraftpe не найдена";
     if (out.size() > 20000) out.resize(20000);
     return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL Java_aurora_Overlay_setFx(JNIEnv*, jclass, jfloat gamma, jfloat zoom) {
+    g_gamma = gamma < 1.0f ? 1.0f : (gamma > 3.0f ? 3.0f : gamma);
+    g_zoom = zoom < 1.0f ? 1.0f : (zoom > 5.0f ? 5.0f : zoom);
+    g_fx = (g_gamma.load() > 1.001f || g_zoom.load() > 1.001f);
 }
 
 // Вызывается из Java (aurora.Overlay.status)
