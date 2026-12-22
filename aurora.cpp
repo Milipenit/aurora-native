@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <cctype>
 #include <cstdio>
+#include <mutex>
+#include <cmath>
+#include <vector>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -243,7 +246,12 @@ static int scan_syms(struct dl_phdr_info* info, size_t, void* data) {
     return 1;
 }
 
-// Ищем в памяти процесса названия настроек игры (как в options.txt) и показываем, что рядом
+// Ищем в памяти процесса названия настроек игры (как в options.txt) и показываем, что рядом.
+// Работает в фоне, смотрит только анонимную память (куча) и только уже загруженные страницы.
+static std::mutex g_optMx;
+static std::string g_optRes;
+static std::atomic<int> g_optState{0};  // 0 не запускали, 1 идёт, 2 готово
+
 static std::string hexs(const unsigned char* p, size_t n) {
     static const char* H = "0123456789abcdef";
     std::string o;
@@ -251,45 +259,83 @@ static std::string hexs(const unsigned char* p, size_t n) {
     return o;
 }
 
-extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scanOpts(JNIEnv* env, jclass) {
+static void opts_worker() {
     static const char* K[] = {"gfx_field_of_view", "gfx_gamma", "ctrl_sprintonmovement"};
     std::string out;
-    int hits[3] = {0, 0, 0}, skipped = 0;
+    int hits[3] = {0, 0, 0}, good[3] = {0, 0, 0};
+    size_t scanned = 0;
+    std::string summ;
+    const size_t PG = 4096, CAP = (size_t)1536 << 20;
     FILE* f = fopen("/proc/self/maps", "r");
-    if (!f) return env->NewStringUTF("нет /proc/self/maps");
-    char line[600];
-    while (fgets(line, sizeof line, f)) {
-        unsigned long a = 0, b = 0; char perm[8] = {0};
-        if (sscanf(line, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r') continue;
-        if (strstr(line, "/dev/") || strstr(line, "dmabuf") || strstr(line, "kgsl") || strstr(line, "mali") ||
-            strstr(line, "ashmem") || strstr(line, "[vvar]") || strstr(line, "libaurora") || strstr(line, "memfd")) { skipped++; continue; }
-        bool lib = strstr(line, "libminecraftpe") != nullptr;
-        const unsigned char* base = (const unsigned char*)a;
-        size_t len = (size_t)(b - a);
-        for (int k = 0; k < 3; k++) {
-            size_t kl = strlen(K[k]);
-            const unsigned char* p = base;
-            size_t left = len;
-            while (left >= kl) {
-                const unsigned char* q = (const unsigned char*)memmem(p, left, K[k], kl);
-                if (!q) break;
-                hits[k]++;
-                if (hits[k] <= 6) {
-                    size_t pre = (size_t)(q - base) >= 32 ? 32 : (size_t)(q - base);
-                    size_t post = (size_t)(base + len - q) >= 64 ? 64 : (size_t)(base + len - q);
-                    out += std::string("[") + K[k] + "] " + (lib ? "в коде игры" : "в памяти") + " @" + std::to_string((unsigned long)q) +
-                           "\n " + hexs(q - pre, pre + post) + "\n";
+    if (f) {
+        char line[600];
+        while (fgets(line, sizeof line, f) && scanned < CAP) {
+            unsigned long a = 0, b = 0; char perm[8] = {0};
+            if (sscanf(line, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r' || perm[1] != 'w') continue;
+            if (strchr(line, '/') || strstr(line, "[vvar]") || strstr(line, "dmabuf") || strstr(line, "kgsl") || strstr(line, "mali")) continue;
+            size_t len = (size_t)(b - a), pages = (len + PG - 1) / PG;
+            std::vector<unsigned char> vec(pages);
+            if (mincore((void*)a, len, vec.data()) != 0) continue;
+            size_t i = 0;
+            while (i < pages) {
+                if (!(vec[i] & 1)) { i++; continue; }
+                size_t j = i;
+                while (j < pages && (vec[j] & 1)) j++;
+                const unsigned char* base = (const unsigned char*)(a + i * PG);
+                size_t rl = (j - i) * PG;
+                scanned += rl;
+                for (int k = 0; k < 3; k++) {
+                    size_t kl = strlen(K[k]);
+                    const unsigned char* p = base;
+                    size_t left = rl;
+                    while (left >= kl) {
+                        const unsigned char* q = (const unsigned char*)memmem(p, left, K[k], kl);
+                        if (!q) break;
+                        hits[k]++;
+                        if (!((q > base && q[-1] == '[') || ((size_t)(base + rl - q) > kl && q[kl] == ']')) && good[k] < 5) {
+                            good[k]++;
+                            out += std::string("[") + K[k] + "] #" + std::to_string(good[k]) + "\n";
+                            const unsigned char* lo = (q - 192 >= base) ? q - 192 : base;
+                            const unsigned char* hi = (q + 192 + kl <= base + rl) ? q + 192 + kl : base + rl;
+                            for (const unsigned char* t = (const unsigned char*)(((uintptr_t)lo + 3) & ~(uintptr_t)3); t + 4 <= hi; t += 4) {
+                                float v; memcpy(&v, t, 4);
+                                if (!(v == v) || !((v >= 0.001f && v <= 1000.f) || (v <= -0.001f && v >= -1000.f))) continue;
+                                bool pr = true;
+                                for (int z = 0; z < 4; z++) if (t[z] < 0x20 || t[z] > 0x7e) pr = false;
+                                if (pr) continue;
+                                char b[40]; snprintf(b, sizeof b, "%+d=%.3g ", (int)(t - q), v);
+                                out += b;
+                                if (k == 0 && fabsf(v - 83.f) < 0.01f) summ += std::string("FOV 83 в окне #") + std::to_string(good[k]) + " смещение " + std::to_string((int)(t - q)) + "\n";
+                                if (k == 1 && (fabsf(v - 0.73f) < 0.006f || fabsf(v - 73.f) < 0.06f)) summ += std::string("ЯРКОСТЬ 73 в окне #") + std::to_string(good[k]) + " смещение " + std::to_string((int)(t - q)) + " значение " + b + "\n";
+                            }
+                            out += "\n";
+                        }
+                        p = q + kl; left = (size_t)(base + rl - p);
+                    }
                 }
-                p = q + kl; left = (size_t)(base + len - p);
+                i = j;
             }
         }
+        fclose(f);
     }
-    fclose(f);
     std::string head = "Найдено: fov=" + std::to_string(hits[0]) + " gamma=" + std::to_string(hits[1]) +
-                       " sprint=" + std::to_string(hits[2]) + " (пропущено областей: " + std::to_string(skipped) + ")\n";
-    out = head + out;
+                       " sprint=" + std::to_string(hits[2]) + " (просмотрено МБ: " + std::to_string(scanned >> 20) + ")\n";
+    out = head + (summ.empty() ? std::string("ПОДСКАЗКА: значения 83/73 рядом с названиями не найдены\n") : "ПОДСКАЗКА:\n" + summ) + out;
     if (out.size() > 20000) out.resize(20000);
-    return env->NewStringUTF(out.c_str());
+    std::lock_guard<std::mutex> lk(g_optMx);
+    g_optRes = out;
+    g_optState = 2;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scanOpts(JNIEnv* env, jclass) {
+    if (g_optState.load() != 1) { g_optState = 1; std::thread(opts_worker).detach(); }
+    return env->NewStringUTF("идёт поиск...");
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scanOptsResult(JNIEnv* env, jclass) {
+    if (g_optState.load() != 2) return env->NewStringUTF("идёт поиск...");
+    std::lock_guard<std::mutex> lk(g_optMx);
+    return env->NewStringUTF(g_optRes.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scan(JNIEnv* env, jclass) {
