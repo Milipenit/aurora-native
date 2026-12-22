@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <cstdint>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <atomic>
 #include <chrono>
@@ -240,6 +241,55 @@ static int scan_syms(struct dl_phdr_info* info, size_t, void* data) {
     *out += "Имён в таблице: " + std::to_string(total) + ", из них C++ (_ZN): " + std::to_string(mangled) + "\n";
     for (int k = 0; k < N; k++) *out += std::string("[") + K[k] + "] найдено: " + std::to_string(cnt[k]) + "\n" + lines[k];
     return 1;
+}
+
+// Ищем в памяти процесса названия настроек игры (как в options.txt) и показываем, что рядом
+static std::string hexs(const unsigned char* p, size_t n) {
+    static const char* H = "0123456789abcdef";
+    std::string o;
+    for (size_t i = 0; i < n; i++) { o += H[p[i] >> 4]; o += H[p[i] & 15]; if (i % 4 == 3) o += ' '; }
+    return o;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scanOpts(JNIEnv* env, jclass) {
+    static const char* K[] = {"gfx_field_of_view", "gfx_gamma", "ctrl_sprintonmovement"};
+    std::string out;
+    int hits[3] = {0, 0, 0}, skipped = 0;
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return env->NewStringUTF("нет /proc/self/maps");
+    char line[600];
+    while (fgets(line, sizeof line, f)) {
+        unsigned long a = 0, b = 0; char perm[8] = {0};
+        if (sscanf(line, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r') continue;
+        if (strstr(line, "/dev/") || strstr(line, "dmabuf") || strstr(line, "kgsl") || strstr(line, "mali") ||
+            strstr(line, "ashmem") || strstr(line, "[vvar]") || strstr(line, "libaurora") || strstr(line, "memfd")) { skipped++; continue; }
+        bool lib = strstr(line, "libminecraftpe") != nullptr;
+        const unsigned char* base = (const unsigned char*)a;
+        size_t len = (size_t)(b - a);
+        for (int k = 0; k < 3; k++) {
+            size_t kl = strlen(K[k]);
+            const unsigned char* p = base;
+            size_t left = len;
+            while (left >= kl) {
+                const unsigned char* q = (const unsigned char*)memmem(p, left, K[k], kl);
+                if (!q) break;
+                hits[k]++;
+                if (hits[k] <= 6) {
+                    size_t pre = (size_t)(q - base) >= 32 ? 32 : (size_t)(q - base);
+                    size_t post = (size_t)(base + len - q) >= 64 ? 64 : (size_t)(base + len - q);
+                    out += std::string("[") + K[k] + "] " + (lib ? "в коде игры" : "в памяти") + " @" + std::to_string((unsigned long)q) +
+                           "\n " + hexs(q - pre, pre + post) + "\n";
+                }
+                p = q + kl; left = (size_t)(base + len - p);
+            }
+        }
+    }
+    fclose(f);
+    std::string head = "Найдено: fov=" + std::to_string(hits[0]) + " gamma=" + std::to_string(hits[1]) +
+                       " sprint=" + std::to_string(hits[2]) + " (пропущено областей: " + std::to_string(skipped) + ")\n";
+    out = head + out;
+    if (out.size() > 20000) out.resize(20000);
+    return env->NewStringUTF(out.c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scan(JNIEnv* env, jclass) {

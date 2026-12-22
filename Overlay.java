@@ -19,6 +19,7 @@ import android.widget.FrameLayout;
 public class Overlay {
     public static native String status();
     public static native String scan();
+    public static native String scanOpts();
     public static native void setFx(float gamma, float zoom);
     static PassWebView web;
     static final long[] taps = new long[64];
@@ -69,6 +70,9 @@ public class Overlay {
         }
         @JavascriptInterface public void setFx(double g, double z) {
             try { Overlay.setFx((float) g, (float) z); } catch (Throwable t) { }
+        }
+        @JavascriptInterface public String scanOpts() {
+            try { return Overlay.scanOpts(); } catch (Throwable t) { return "Ошибка: " + t; }
         }
         @JavascriptInterface public int cps() { return Overlay.cps(); }
         @JavascriptInterface public void setOpen(boolean o) { if (web != null) web.open = o; }
