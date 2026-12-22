@@ -20,6 +20,10 @@ public class Overlay {
     public static native String status();
     public static native String scan();
     public static native String scanOpts();
+    public static native String valFirst(float v);
+    public static native String valNext(float v);
+    public static native String valResult();
+    public static native String valWrite(float v);
     public static native String scanOptsResult();
     public static native void setFx(float gamma, float zoom);
     static PassWebView web;
@@ -74,6 +78,18 @@ public class Overlay {
         }
         @JavascriptInterface public String scanOptsResult() {
             try { return Overlay.scanOptsResult(); } catch (Throwable t) { return "Ошибка: " + t; }
+        }
+        @JavascriptInterface public String valFirst(double v) {
+            try { return Overlay.valFirst((float) v); } catch (Throwable t) { return "Ошибка: " + t; }
+        }
+        @JavascriptInterface public String valNext(double v) {
+            try { return Overlay.valNext((float) v); } catch (Throwable t) { return "Ошибка: " + t; }
+        }
+        @JavascriptInterface public String valResult() {
+            try { return Overlay.valResult(); } catch (Throwable t) { return "Ошибка: " + t; }
+        }
+        @JavascriptInterface public String valWrite(double v) {
+            try { return Overlay.valWrite((float) v); } catch (Throwable t) { return "Ошибка: " + t; }
         }
         @JavascriptInterface public String scanOpts() {
             try { return Overlay.scanOpts(); } catch (Throwable t) { return "Ошибка: " + t; }

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <mutex>
 #include <cmath>
+#include <sys/uio.h>
 #include <vector>
 #include <cstring>
 #include <atomic>
@@ -336,6 +337,96 @@ extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scanOptsResult(JNIEnv* 
     if (g_optState.load() != 2) return env->NewStringUTF("идёт поиск...");
     std::lock_guard<std::mutex> lk(g_optMx);
     return env->NewStringUTF(g_optRes.c_str());
+}
+
+// ---- Поиск ячейки настройки по значению (FOV или яркость): ищем число, потом сужаем ----
+struct Cand { uintptr_t a; float sc; };
+static std::vector<Cand> g_cand;
+static std::mutex g_valMx;
+static std::atomic<int> g_valState{0};
+static std::string g_valMsg;
+
+static bool rd4(uintptr_t a, float* v) {
+    struct iovec l = {v, 4}, rr = {(void*)a, 4};
+    return process_vm_readv(getpid(), &l, 1, &rr, 1, 0) == 4;
+}
+static bool wr4(uintptr_t a, float v) {
+    struct iovec l = {&v, 4}, rr = {(void*)a, 4};
+    return process_vm_writev(getpid(), &l, 1, &rr, 1, 0) == 4;
+}
+static bool nearf(float x, float t) {
+    float tol = 0.0005f * (fabsf(t) > 1.f ? fabsf(t) : 1.f);
+    return fabsf(x - t) < tol;
+}
+
+static void val_worker(float v, bool first) {
+    std::vector<Cand> out;
+    const float tg[2] = {v, v / 100.f}, sc[2] = {1.f, 0.01f};
+    if (first) {
+        FILE* f = fopen("/proc/self/maps", "r");
+        const size_t PG = 4096, CAP = 400000;
+        if (f) {
+            char line[600];
+            while (fgets(line, sizeof line, f) && out.size() < CAP) {
+                unsigned long a = 0, b = 0; char perm[8] = {0};
+                if (sscanf(line, "%lx-%lx %7s", &a, &b, perm) != 3 || perm[0] != 'r' || perm[1] != 'w') continue;
+                if (strchr(line, '/') || strstr(line, "[vvar]") || strstr(line, "dmabuf") || strstr(line, "kgsl") || strstr(line, "mali")) continue;
+                size_t len = (size_t)(b - a), pages = (len + PG - 1) / PG;
+                std::vector<unsigned char> vec(pages);
+                if (mincore((void*)a, len, vec.data()) != 0) continue;
+                for (size_t i = 0; i < pages && out.size() < CAP; i++) {
+                    if (!(vec[i] & 1)) continue;
+                    const float* p = (const float*)(a + i * PG);
+                    for (size_t k = 0; k < PG / 4; k++) {
+                        float x = p[k];
+                        for (int t = 0; t < 2; t++)
+                            if (nearf(x, tg[t])) out.push_back({(uintptr_t)(p + k), sc[t]});
+                    }
+                }
+            }
+            fclose(f);
+        }
+    } else {
+        std::vector<Cand> cur;
+        { std::lock_guard<std::mutex> lk(g_valMx); cur = g_cand; }
+        for (const Cand& c : cur) {
+            float x;
+            if (rd4(c.a, &x) && nearf(x, v * c.sc)) out.push_back(c);
+        }
+    }
+    std::string msg = "Кандидатов: " + std::to_string(out.size()) + "\n";
+    for (size_t i = 0; i < out.size() && i < 12; i++) {
+        float x = 0; rd4(out[i].a, &x);
+        char b[80]; snprintf(b, sizeof b, "%lx  значение %.4g  масштаб %.2f\n", (unsigned long)out[i].a, x, out[i].sc);
+        msg += b;
+    }
+    std::lock_guard<std::mutex> lk(g_valMx);
+    g_cand = out; g_valMsg = msg; g_valState = 2;
+}
+
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_valFirst(JNIEnv* env, jclass, jfloat v) {
+    if (g_valState.load() != 1) { g_valState = 1; std::thread(val_worker, (float)v, true).detach(); }
+    return env->NewStringUTF("идёт поиск...");
+}
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_valNext(JNIEnv* env, jclass, jfloat v) {
+    if (g_valState.load() != 1) { g_valState = 1; std::thread(val_worker, (float)v, false).detach(); }
+    return env->NewStringUTF("идёт поиск...");
+}
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_valResult(JNIEnv* env, jclass) {
+    if (g_valState.load() != 2) return env->NewStringUTF("идёт поиск...");
+    std::lock_guard<std::mutex> lk(g_valMx);
+    return env->NewStringUTF(g_valMsg.c_str());
+}
+extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_valWrite(JNIEnv* env, jclass, jfloat v) {
+    if (v < 0.f) v = 0.f;
+    if (v > 200.f) v = 200.f;
+    std::lock_guard<std::mutex> lk(g_valMx);
+    size_t n = g_cand.size();
+    if (n == 0) return env->NewStringUTF("нет кандидатов, сначала «Найти»");
+    if (n > 24) return env->NewStringUTF(("слишком много кандидатов: " + std::to_string(n) + ", сузь поиск").c_str());
+    int ok = 0;
+    for (const Cand& c : g_cand) if (wr4(c.a, v * c.sc)) ok++;
+    return env->NewStringUTF(("записано в " + std::to_string(ok) + " из " + std::to_string(n)).c_str());
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_aurora_Overlay_scan(JNIEnv* env, jclass) {
