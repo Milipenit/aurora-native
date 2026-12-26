@@ -1,0 +1,21 @@
+name: packs
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  dex:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build classes9.dex
+        run: |
+          ANDROID_JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          D8=$(ls -d $ANDROID_HOME/build-tools/*/d8 | sort -V | tail -1)
+          mkdir -p out dex9
+          javac --release 8 -cp "$ANDROID_JAR" -d out Packs.java
+          "$D8" --min-api 21 --lib "$ANDROID_JAR" --output dex9 $(find out -name '*.class')
+          mv dex9/classes.dex dex9/classes9.dex
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packs-dex
+          path: dex9/classes9.dex
